@@ -1,0 +1,746 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>Stick Cricket Physics</title>
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+            user-select: none;
+        }
+        body {
+            background-color: #ffffff;
+            color: #000000;
+            font-family: 'Courier New', Courier, monospace;
+            overflow: hidden;
+            touch-action: none;
+        }
+        
+        #gameCanvas {
+            display: block;
+            width: 100vw;
+            height: 100vh;
+        }
+
+        .overlay {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100vw;
+            height: 100vh;
+            background: rgba(255, 255, 255, 0.95);
+            display: flex;
+            flex-direction: column;
+            justify-content: center;
+            align-items: center;
+            z-index: 10;
+            text-align: center;
+            padding: 20px;
+        }
+
+        h1 {
+            font-size: 2.5rem;
+            margin-bottom: 10px;
+            text-transform: uppercase;
+            letter-spacing: 2px;
+        }
+        p {
+            font-size: 1.1rem;
+            margin-bottom: 30px;
+            max-width: 600px;
+            line-height: 1.5;
+            font-weight: bold;
+        }
+
+        button {
+            padding: 15px 40px;
+            font-size: 1.2rem;
+            font-family: inherit;
+            font-weight: bold;
+            background-color: #000;
+            color: #fff;
+            border: 4px solid #000;
+            cursor: pointer;
+            text-transform: uppercase;
+            transition: all 0.2s;
+        }
+        button:active {
+            background-color: #fff;
+            color: #000;
+        }
+
+        #landscapeWarning {
+            display: none;
+            background: #000;
+            color: #fff;
+            z-index: 50;
+        }
+        @media screen and (orientation: portrait) {
+            #landscapeWarning { display: flex; }
+        }
+
+        #ui-layer {
+            position: absolute;
+            top: 20px;
+            left: 20px;
+            right: 20px;
+            display: flex;
+            justify-content: space-between;
+            pointer-events: none;
+            font-size: 1.5rem;
+            font-weight: bold;
+            z-index: 5;
+        }
+    </style>
+</head>
+<body>
+
+    <div id="ui-layer" style="display: none;">
+        <div id="scoreDisplay">SCORE: 0</div>
+        <div id="statusDisplay">READY...</div>
+    </div>
+
+    <canvas id="gameCanvas"></canvas>
+
+    <div id="startScreen" class="overlay">
+        <h1>Motion Stick Cricket</h1>
+        <p>Hold phone in <b>LANDSCAPE</b>.<br><br>Tilt LEFT/MIDDLE to tap bat.<br>Flick RIGHT to swing!<br><br>Real physics: Timing and swing speed matter.</p>
+        <button id="startBtn">Enable Motion & Play</button>
+    </div>
+
+    <div id="gameOverScreen" class="overlay" style="display: none;">
+        <h1>BOWLED OUT!</h1>
+        <p id="finalScoreText">You scored: 0 runs</p>
+        <button id="restartBtn">Play Again</button>
+    </div>
+
+    <div id="landscapeWarning" class="overlay">
+        <h1>Rotate Device</h1>
+        <p>Landscape mode required.</p>
+    </div>
+
+    <script>
+        const canvas = document.getElementById('gameCanvas');
+        const ctx = canvas.getContext('2d');
+        const startScreen = document.getElementById('startScreen');
+        const gameOverScreen = document.getElementById('gameOverScreen');
+        const startBtn = document.getElementById('startBtn');
+        const restartBtn = document.getElementById('restartBtn');
+        const scoreDisplay = document.getElementById('scoreDisplay');
+        const statusDisplay = document.getElementById('statusDisplay');
+        const uiLayer = document.getElementById('ui-layer');
+
+        // --- Core Scaling & Dimensions ---
+        let groundY = 0;
+        let scale = 1;
+
+        function resize() {
+            canvas.width = window.innerWidth;
+            canvas.height = window.innerHeight;
+            groundY = canvas.height * 0.8;
+            scale = canvas.width / 1000; // Base scale for physics consistency
+            
+            // Re-position static elements
+            batter.x = canvas.width * 0.2;
+            batter.batLength = canvas.height * 0.22;
+        }
+        window.addEventListener('resize', resize);
+
+        // --- Game State & Entities ---
+        let gameState = 'START'; 
+        let score = 0;
+        
+        let currentTilt = 0; 
+        let previousBatAngle = Math.PI / 2;
+        let angularVelocity = 0;
+        let lastTapTime = 0;
+
+        const batter = {
+            x: 0,
+            y: 0,
+            batAngle: Math.PI / 2, // 90 deg (down)
+            batLength: 150,
+            pivotX: 0,
+            pivotY: 0,
+            isTapping: false
+        };
+
+        const ball = {
+            x: 0, y: 0, radius: 8,
+            vx: 0, vy: 0,
+            active: false,
+            state: 'IDLE', // IDLE, BOWLED, HIT
+            gravity: 0.15,
+            bounce: -0.7
+        };
+
+        const wicket = {
+            x: 0, y: 0, width: 25, height: 80
+        };
+
+        let tapEffects = []; // Array to hold visual "comic lines"
+
+        // --- Initialization ---
+        resize();
+
+        function initGame() {
+            score = 0;
+            scoreDisplay.innerText = `SCORE: ${score}`;
+            tapEffects = [];
+            bowlBall();
+            gameState = 'PLAYING';
+            startScreen.style.display = 'none';
+            gameOverScreen.style.display = 'none';
+            uiLayer.style.display = 'flex';
+            requestAnimationFrame(gameLoop);
+        }
+
+        function bowlBall() {
+            ball.x = canvas.width + 100;
+            ball.y = groundY - 120 * scale; 
+            
+            // Physics variables for bowling
+            let speedX = (7.5 + Math.random() * 3.5 + (score * 0.1)) * scale;
+            ball.vx = -speedX;
+            ball.vy = (Math.random() * 2) * scale; // Slight downward arc
+            
+            ball.active = true;
+            ball.state = 'BOWLED';
+            statusDisplay.innerText = "BOWLED!";
+            statusDisplay.style.color = "red";
+        }
+
+        // --- Sensor Handling ---
+        function handleOrientation(event) {
+            if (gameState !== 'PLAYING') return;
+
+            let rawTilt = 0;
+            let orient = screen.orientation ? screen.orientation.angle : window.orientation;
+
+            if (orient === 90 || orient === -270) rawTilt = event.beta;
+            else if (orient === -90 || orient === 270) rawTilt = -event.beta;
+            else rawTilt = event.gamma;
+
+            rawTilt = Math.max(-45, Math.min(45, rawTilt));
+            
+            // Map tilt to bat angle:
+            // -45 (Left tilt) -> ~170 deg (Backlift)
+            // 0 (Middle) -> 90 deg (Tap position)
+            // 45 (Right tilt) -> ~10 deg (Swing follow-through)
+            let targetDegrees = 90 - (rawTilt * 1.8); 
+            
+            // Smooth the bat movement slightly for physics stability
+            let targetRads = targetDegrees * (Math.PI / 180);
+            
+            // Calculate angular velocity (how fast bat is swinging)
+            angularVelocity = (targetRads - batter.batAngle);
+            batter.batAngle = targetRads;
+            
+            checkGroundTap();
+        }
+
+        function checkGroundTap() {
+            // If bat is pointing almost straight down and hit the ground bounds
+            const batTipY = batter.pivotY + Math.sin(batter.batAngle) * batter.batLength;
+            
+            if (batTipY >= groundY - 5 && batter.batAngle > 1.2 && batter.batAngle < 1.9) {
+                if (!batter.isTapping) {
+                    batter.isTapping = true;
+                    // Prevent spamming the tap effect
+                    if (Date.now() - lastTapTime > 300) {
+                        spawnTapEffect(batter.pivotX + Math.cos(batter.batAngle) * batter.batLength, groundY);
+                        lastTapTime = Date.now();
+                    }
+                }
+            } else {
+                batter.isTapping = false;
+            }
+        }
+
+        async function requestSensorAccess() {
+            if (typeof DeviceOrientationEvent !== 'undefined' && typeof DeviceOrientationEvent.requestPermission === 'function') {
+                try {
+                    const permission = await DeviceOrientationEvent.requestPermission();
+                    if (permission === 'granted') {
+                        window.addEventListener('deviceorientation', handleOrientation);
+                        initGame();
+                    } else {
+                        alert("Sensor permission denied.");
+                    }
+                } catch (e) {
+                    alert("Sensors blocked. Needs secure HTTPS connection.");
+                }
+            } else {
+                window.addEventListener('deviceorientation', handleOrientation);
+                initGame();
+            }
+        }
+
+        startBtn.addEventListener('click', requestSensorAccess);
+        restartBtn.addEventListener('click', initGame);
+
+        // --- Visual FX ---
+        function spawnTapEffect(x, y) {
+            tapEffects.push({
+                x: x, y: y,
+                life: 1.0, // Fades from 1 to 0
+                lines: Array.from({length: 5}, () => ({
+                    angle: Math.PI + (Math.random() * Math.PI), // Pointing upwards
+                    length: 15 + Math.random() * 20,
+                    speed: 2 + Math.random() * 3
+                }))
+            });
+        }
+
+        function drawEffects() {
+            for (let i = tapEffects.length - 1; i >= 0; i--) {
+                let fx = tapEffects[i];
+                ctx.lineWidth = 3;
+                ctx.strokeStyle = `rgba(0, 0, 0, ${fx.life})`;
+                ctx.lineCap = 'round';
+                
+                fx.lines.forEach(line => {
+                    let endX = fx.x + Math.cos(line.angle) * line.length;
+                    let endY = fx.y + Math.sin(line.angle) * line.length;
+                    
+                    ctx.beginPath();
+                    // Start line slightly away from center for burst effect
+                    ctx.moveTo(fx.x + Math.cos(line.angle) * 5, fx.y + Math.sin(line.angle) * 5);
+                    ctx.lineTo(endX, endY);
+                    ctx.stroke();
+                    
+                    // Expand lines outward
+                    line.length += line.speed;
+                });
+                
+                fx.life -= 0.05;
+                if (fx.life <= 0) tapEffects.splice(i, 1);
+            }
+        }
+
+        // --- Physics & Collision ---
+        
+        // Helper: Distance from Point to Line Segment
+        function distToSegment(px, py, x1, y1, x2, y2) {
+            let l2 = (x1-x2)*(x1-x2) + (y1-y2)*(y1-y2);
+            if (l2 == 0) return Math.hypot(px-x1, py-y1);
+            let t = Math.max(0, Math.min(1, ((px - x1) * (x2 - x1) + (py - y1) * (y2 - y1)) / l2));
+            let projX = x1 + t * (x2 - x1);
+            let projY = y1 + t * (y2 - y1);
+            return Math.hypot(px - projX, py - projY);
+        }
+
+        function checkPhysics() {
+            if (!ball.active) return;
+
+            // Apply Gravity to ball
+            ball.vy += ball.gravity;
+            ball.x += ball.vx;
+            ball.y += ball.vy;
+
+            // 1. Ground Collision (Pitch Bounce)
+            if (ball.y + ball.radius > groundY) {
+                ball.y = groundY - ball.radius;
+                ball.vy *= ball.bounce;
+                ball.vx *= 0.99; // Slight friction
+            }
+
+            // 2. Wicket Collision (Game Over check)
+            wicket.x = batter.x - (60 * scale);
+            wicket.y = groundY - wicket.height;
+            
+            // Simple bounding box intersection for wicket
+            if (ball.state === 'BOWLED' &&
+                ball.x - ball.radius < wicket.x + wicket.width &&
+                ball.x + ball.radius > wicket.x &&
+                ball.y + ball.radius > wicket.y &&
+                ball.y - ball.radius < wicket.y + wicket.height) {
+                
+                // Hit the wicket!
+                gameOver();
+            }
+
+            // 3. Bat vs Ball Collision
+            if (ball.state === 'BOWLED') {
+                const batEndX = batter.pivotX + Math.cos(batter.batAngle) * batter.batLength;
+                const batEndY = batter.pivotY + Math.sin(batter.batAngle) * batter.batLength;
+
+                const distance = distToSegment(ball.x, ball.y, batter.pivotX, batter.pivotY, batEndX, batEndY);
+
+                if (distance <= ball.radius + 4) { // +4 for bat thickness
+                    ball.state = 'HIT';
+                    
+                    // Swing speed determines power (negative angular velocity means swinging right)
+                    let swingSpeed = -angularVelocity; 
+                    
+                    // Base power just for making contact
+                    let hitPowerX = 3 * scale; 
+                    let hitPowerY = -2 * scale;
+                    
+                    if (swingSpeed > 0) {
+                        // Forward swing multiplier
+                        hitPowerX += (swingSpeed * 30 * scale);
+                        // Hit it slightly upward based on swing
+                        hitPowerY -= (swingSpeed * 15 * scale);
+                    }
+
+                    // Apply new velocity vector
+                    ball.vx = Math.max(hitPowerX, 2); // Ensure it at least moves forward
+                    ball.vy = hitPowerY;
+
+                    // Score Logic based on distance/power
+                    statusDisplay.style.color = "green";
+                    if (ball.vx > 18 * scale) {
+                        score += 6;
+                        statusDisplay.innerText = "SIX!";
+                    } else if (ball.vx > 12 * scale) {
+                        score += 4;
+                        statusDisplay.innerText = "FOUR!";
+                    } else {
+                        score += 1;
+                        statusDisplay.innerText = "HIT!";
+                    }
+                    scoreDisplay.innerText = `SCORE: ${score}`;
+                    
+                    // Spawn a mini effect on the ball impact
+                    spawnTapEffect(ball.x, ball.y);
+                }
+            }
+
+            // 4. Reset Ball if it goes out of bounds
+            if (ball.x > canvas.width + 100 || (ball.x < -100 && ball.state !== 'BOWLED')) {
+                ball.active = false;
+                setTimeout(bowlBall, 800);
+            }
+        }
+
+        function gameOver() {
+            gameState = 'GAMEOVER';
+            uiLayer.style.display = 'none';
+            gameOverScreen.style.display = 'flex';
+            document.getElementById('finalScoreText').innerText = `You scored: ${score} runs`;
+            
+            // Shatter the stumps visually
+            tapEffects.push({
+                x: wicket.x + wicket.width/2, y: groundY - wicket.height/2,
+                life: 1.0,
+                lines: Array.from({length: 8}, () => ({
+                    angle: Math.random() * Math.PI * 2,
+                    length: 20, speed: 5
+                }))
+            });
+        }
+
+        // --- Drawing ---
+        function drawEnvironment() {
+            // Ground
+            ctx.strokeStyle = '#000';
+            ctx.lineWidth = 4;
+            ctx.beginPath();
+            ctx.moveTo(0, groundY);
+            ctx.lineTo(canvas.width, groundY);
+            ctx.stroke();
+
+            // Wickets
+            ctx.lineWidth = 5;
+            for(let i=0; i<3; i++) {
+                ctx.beginPath();
+                let wx = wicket.x + (i * 10 * scale);
+                ctx.moveTo(wx, groundY);
+                ctx.lineTo(wx, wicket.y);
+                ctx.stroke();
+            }
+            // Bails
+            ctx.beginPath();
+            ctx.moveTo(wicket.x - 2, wicket.y);
+            ctx.lineTo(wicket.x + wicket.width + 2, wicket.y);
+            ctx.stroke();
+        }
+
+        // --- Geometric Cartoon Characters ---
+        // Characters are drawn entirely with canvas primitives:
+        // circles, rounded rectangles, polygons, lines and arcs.
+        // Physics/collision coordinates remain independent of the artwork.
+
+        function roundedRect(x, y, w, h, r, fill, stroke = '#000', lineWidth = 4) {
+            ctx.beginPath();
+            const rr = Math.min(r, Math.abs(w) / 2, Math.abs(h) / 2);
+            ctx.roundRect(x, y, w, h, rr);
+            if (fill) {
+                ctx.fillStyle = fill;
+                ctx.fill();
+            }
+            if (stroke) {
+                ctx.strokeStyle = stroke;
+                ctx.lineWidth = lineWidth;
+                ctx.stroke();
+            }
+        }
+
+        function circle(x, y, r, fill = '#fff', stroke = '#000', lineWidth = 4) {
+            ctx.beginPath();
+            ctx.arc(x, y, r, 0, Math.PI * 2);
+            if (fill) {
+                ctx.fillStyle = fill;
+                ctx.fill();
+            }
+            if (stroke) {
+                ctx.strokeStyle = stroke;
+                ctx.lineWidth = lineWidth;
+                ctx.stroke();
+            }
+        }
+
+        function polygon(points, fill = '#fff', stroke = '#000', lineWidth = 4) {
+            ctx.beginPath();
+            ctx.moveTo(points[0][0], points[0][1]);
+            for (let i = 1; i < points.length; i++) {
+                ctx.lineTo(points[i][0], points[i][1]);
+            }
+            ctx.closePath();
+            if (fill) {
+                ctx.fillStyle = fill;
+                ctx.fill();
+            }
+            if (stroke) {
+                ctx.strokeStyle = stroke;
+                ctx.lineWidth = lineWidth;
+                ctx.lineJoin = 'round';
+                ctx.stroke();
+            }
+        }
+
+        function drawStickman() { drawBatsman(); }
+
+        function drawBatsman() {
+            const s = scale;
+            const baseX = batter.x;
+            const ground = groundY;
+
+            // Keep the original physics pivot tied to the character.
+            const headY = ground - 215 * s;
+            batter.pivotX = baseX + 18 * s;
+            batter.pivotY = headY + 48 * s;
+
+            // Small body, oversized rounded head.
+            roundedRect(baseX - 42*s, ground - 165*s, 84*s, 72*s, 22*s, '#888', '#000', 5*s);
+
+            // Legs / pads: compact geometric forms.
+            roundedRect(baseX - 60*s, ground - 105*s, 35*s, 105*s, 12*s, '#eee', '#000', 5*s);
+            roundedRect(baseX + 25*s, ground - 105*s, 35*s, 105*s, 12*s, '#eee', '#000', 5*s);
+
+            // Shoes.
+            roundedRect(baseX - 70*s, ground - 18*s, 52*s, 20*s, 10*s, '#888', '#000', 5*s);
+            roundedRect(baseX + 18*s, ground - 18*s, 52*s, 20*s, 10*s, '#888', '#000', 5*s);
+
+            // Large helmet/head.
+            circle(baseX, headY, 55*s, '#fff', '#000', 5*s);
+            // Helmet shell.
+            ctx.beginPath();
+            ctx.arc(baseX, headY, 55*s, Math.PI, Math.PI * 2);
+            ctx.closePath();
+            ctx.fillStyle = '#888';
+            ctx.fill();
+            ctx.strokeStyle = '#000';
+            ctx.lineWidth = 5*s;
+            ctx.stroke();
+
+            // Helmet brim.
+            roundedRect(baseX - 42*s, headY - 4*s, 88*s, 14*s, 7*s, '#888', '#000', 4*s);
+
+            // Face/eyes.
+            circle(baseX - 16*s, headY + 15*s, 7*s, '#000', null);
+            circle(baseX + 16*s, headY + 15*s, 7*s, '#000', null);
+
+            // Geometric grille.
+            ctx.strokeStyle = '#000';
+            ctx.lineWidth = 3*s;
+            for (let i = -2; i <= 2; i++) {
+                ctx.beginPath();
+                ctx.moveTo(baseX + i*13*s, headY + 27*s);
+                ctx.lineTo(baseX + i*13*s, headY + 52*s);
+                ctx.stroke();
+            }
+            ctx.beginPath();
+            ctx.arc(baseX, headY + 28*s, 38*s, 0, Math.PI);
+            ctx.stroke();
+
+            // Arms, built from rounded capsules/lines.
+            ctx.lineCap = 'round';
+            ctx.lineWidth = 18*s;
+            ctx.strokeStyle = '#fff';
+            ctx.beginPath();
+            ctx.moveTo(baseX - 32*s, headY + 65*s);
+            ctx.lineTo(batter.pivotX, batter.pivotY);
+            ctx.stroke();
+
+            // Gloves.
+            circle(batter.pivotX - 5*s, batter.pivotY, 15*s, '#fff', '#000', 4*s);
+            circle(batter.pivotX + 10*s, batter.pivotY + 12*s, 15*s, '#fff', '#000', 4*s);
+
+            // Bat — physics uses the same pivot and angle as before.
+            const batEndX = batter.pivotX + Math.cos(batter.batAngle) * batter.batLength;
+            const batEndY = batter.pivotY + Math.sin(batter.batAngle) * batter.batLength;
+
+            ctx.lineCap = 'round';
+            ctx.lineWidth = 20*s;
+            ctx.strokeStyle = '#ddd';
+            ctx.beginPath();
+            ctx.moveTo(batter.pivotX, batter.pivotY);
+            ctx.lineTo(batEndX, batEndY);
+            ctx.stroke();
+
+            ctx.lineWidth = 5*s;
+            ctx.strokeStyle = '#000';
+            ctx.stroke();
+
+            // Bat handle.
+            ctx.lineWidth = 9*s;
+            ctx.strokeStyle = '#888';
+            ctx.beginPath();
+            ctx.moveTo(batter.pivotX, batter.pivotY);
+            ctx.lineTo(
+                batter.pivotX + Math.cos(batter.batAngle) * 24*s,
+                batter.pivotY + Math.sin(batter.batAngle) * 24*s
+            );
+            ctx.stroke();
+
+            // Bat grip bands.
+            ctx.lineWidth = 3*s;
+            for (let i = 7; i < 23; i += 6) {
+                const gx = batter.pivotX + Math.cos(batter.batAngle) * i*s;
+                const gy = batter.pivotY + Math.sin(batter.batAngle) * i*s;
+                ctx.beginPath();
+                ctx.arc(gx, gy, 4*s, 0, Math.PI * 2);
+                ctx.stroke();
+            }
+        }
+
+        function drawBowler() {
+            const s = scale;
+            const x = canvas.width * 0.78;
+            const ground = groundY;
+            const headY = ground - 225*s;
+
+            // Small body.
+            polygon([
+                [x - 42*s, ground - 170*s],
+                [x + 35*s, ground - 160*s],
+                [x + 45*s, ground - 90*s],
+                [x - 28*s, ground - 92*s]
+            ], '#888', '#000', 5*s);
+
+            // Supporting leg.
+            roundedRect(x - 22*s, ground - 100*s, 34*s, 100*s, 12*s, '#eee', '#000', 5*s);
+
+            // Striding leg.
+            ctx.lineCap = 'round';
+            ctx.lineWidth = 32*s;
+            ctx.strokeStyle = '#eee';
+            ctx.beginPath();
+            ctx.moveTo(x + 15*s, ground - 125*s);
+            ctx.lineTo(x + 78*s, ground - 55*s);
+            ctx.stroke();
+            ctx.lineWidth = 5*s;
+            ctx.strokeStyle = '#000';
+            ctx.stroke();
+
+            // Shoes.
+            roundedRect(x - 35*s, ground - 18*s, 55*s, 20*s, 10*s, '#888', '#000', 5*s);
+            roundedRect(x + 63*s, ground - 48*s, 52*s, 20*s, 10*s, '#888', '#000', 5*s);
+
+            // Oversized head.
+            circle(x, headY, 58*s, '#fff', '#000', 5*s);
+            circle(x - 18*s, headY + 10*s, 7*s, '#000', null);
+            circle(x + 18*s, headY + 10*s, 7*s, '#000', null);
+
+            // Simple smile.
+            ctx.beginPath();
+            ctx.arc(x, headY + 15*s, 18*s, 0.15*Math.PI, 0.85*Math.PI);
+            ctx.strokeStyle = '#000';
+            ctx.lineWidth = 4*s;
+            ctx.stroke();
+
+            // Bowling arm.
+            ctx.lineCap = 'round';
+            ctx.lineWidth = 18*s;
+            ctx.strokeStyle = '#fff';
+            ctx.beginPath();
+            ctx.moveTo(x - 30*s, headY + 55*s);
+            ctx.lineTo(x + 42*s, headY + 75*s);
+            ctx.stroke();
+            ctx.lineWidth = 5*s;
+            ctx.strokeStyle = '#000';
+            ctx.stroke();
+            circle(x + 47*s, headY + 76*s, 15*s, '#fff', '#000', 4*s);
+
+            // Raised bowling arm.
+            ctx.lineWidth = 18*s;
+            ctx.strokeStyle = '#fff';
+            ctx.beginPath();
+            ctx.moveTo(x + 25*s, headY + 45*s);
+            ctx.lineTo(x + 80*s, headY - 15*s);
+            ctx.stroke();
+            ctx.lineWidth = 5*s;
+            ctx.strokeStyle = '#000';
+            ctx.stroke();
+            circle(x + 86*s, headY - 22*s, 15*s, '#fff', '#000', 4*s);
+
+            // Tiny geometric hair marks.
+            ctx.lineWidth = 4*s;
+            ctx.lineCap = 'round';
+            for (let i = -1; i <= 1; i++) {
+                ctx.beginPath();
+                ctx.moveTo(x + i*10*s, headY - 56*s);
+                ctx.lineTo(x + i*14*s, headY - 68*s);
+                ctx.stroke();
+            }
+        }
+
+        function drawBall() {
+            if (!ball.active) return;
+
+            const r = ball.radius * scale;
+
+            // Motion trail remains monochrome; only the ball itself is red.
+            ctx.fillStyle = 'rgba(0,0,0,0.16)';
+            ctx.beginPath();
+            ctx.arc(ball.x - ball.vx * 0.9, ball.y - ball.vy * 0.9, r * 0.72, 0, Math.PI * 2);
+            ctx.fill();
+
+            // Red ball with black border.
+            circle(ball.x, ball.y, r, '#e53935', '#000', Math.max(2, 3*scale));
+
+            // Geometric seam.
+            ctx.save();
+            ctx.strokeStyle = '#fff';
+            ctx.lineWidth = Math.max(1.5, 2*scale);
+            ctx.setLineDash([3*scale, 3*scale]);
+            ctx.beginPath();
+            ctx.arc(ball.x, ball.y, r * 0.72, -0.9, 0.9);
+            ctx.stroke();
+            ctx.restore();
+        }
+
+        function gameLoop() {
+            if (gameState !== 'PLAYING') return;
+
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+            drawEnvironment();
+            checkPhysics();
+            drawBatsman();
+            drawBowler();
+            drawBall();
+            drawEffects(); // Render comic tap lines
+
+            requestAnimationFrame(gameLoop);
+        }
+    </script>
+</body>
+</html>
+
+
